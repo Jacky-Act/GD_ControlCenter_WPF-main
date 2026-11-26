@@ -18,6 +18,10 @@ using System.Windows.Input;
  * 1. 渲染节流阀限制为 30FPS，修改 _lastRenderTime 逻辑需考虑 UI 线程负载。
  * 2. 坐标轴记忆功能通过 SaveLimitsToViewModel 实现，依赖于 ViewModel 层的 SavedAxisLimits 属性。
  * 3. 触控框选逻辑通过拦截 Preview 事件屏蔽了 ScottPlot 原生的右键平移。
+ * 4. 【严禁调换】寻峰标注的绘制顺序：必须先 ClearPeakAnnotations()，再 HandleScalingLogic()，最后 DrawTrackedPeaks()。
+ *    ScottPlot 会把 Text 的坐标计入数据范围，若 AutoScale 执行时标注仍锚在纵轴顶端，两者会互相抬升形成正反馈，
+ *    纵轴将逐帧膨胀直至撞上边界上限，表现为「自动范围」退化成「最大范围」。
+ * 5. 自动量程边界 (_boundaryLimits) 与「最大范围」固定视野 (_maxLimits) 分离，前者按峰值自适应上调，后者恒为 0~70000。
  */
 
 namespace GD_ControlCenter_WPF.Views.Pages
@@ -50,9 +54,36 @@ namespace GD_ControlCenter_WPF.Views.Pages
         private DateTime _lastRenderTime = DateTime.MinValue;
 
         /// <summary>
-        /// 图表允许显示的物理最大边界限制。
+        /// 「最大范围」按钮使用的固定极限视野（Y 轴固定 BoundaryBottom ~ BoundaryDefaultTop）。
+        /// 与自动量程边界 _boundaryLimits 解耦，避免信号超过 70000 时两者重合。
         /// </summary>
         private AxisLimits? _maxLimits = null;
+
+        /// <summary>
+        /// 自动量程的边界规则实例。单独持有引用，以便在信号超过 70000 时上调上限，
+        /// 避免 AutoScale 的结果被硬编码上限钳位成与「最大范围」完全相同的视野。
+        /// </summary>
+        private ScottPlot.AxisRules.MaximumBoundary? _boundaryRule;
+
+        /// <summary>
+        /// 自动量程边界：Y 轴为 BoundaryBottom ~ max(70000, 峰值×1.15)，每帧按真实数据上调，只升不降。
+        /// </summary>
+        private AxisLimits? _boundaryLimits;
+
+        /// <summary>
+        /// 边界下限（Y 轴负向留白）。
+        /// </summary>
+        private const double BoundaryBottom = -1000;
+
+        /// <summary>
+        /// 边界默认上限，与「最大范围」保持一致。
+        /// </summary>
+        private const double BoundaryDefaultTop = 70000;
+
+        /// <summary>
+        /// 边界相对数据峰值的预留系数，必须大于 AutoScale 的边距比例，否则仍会被钳位。
+        /// </summary>
+        private const double BoundaryHeadroom = 1.15;
 
         /// <summary>
         /// 记录最后一次右键点击处的 X 轴波长坐标。
@@ -263,8 +294,17 @@ namespace GD_ControlCenter_WPF.Views.Pages
                 Dispatcher.Invoke(() =>
                 {
                     _isContinuousAutoScale = true;
-                    if (_currentData != null) RenderPlot(_currentData);
-                    else { SpecPlot.Plot.Axes.Rules.Clear(); SpecPlot.Plot.Axes.AutoScale(); SpecPlot.Refresh(); }
+                    if (_currentData != null)
+                    {
+                        RenderPlot(_currentData);
+                    }
+                    else
+                    {
+                        // 注意：此处不能 Clear() 规则，否则边界保护会永久丢失（规则仅在首帧重建）
+                        EnsureBoundaryRule();
+                        SpecPlot.Plot.Axes.AutoScale();
+                        SpecPlot.Refresh();
+                    }
                 });
             });
 
@@ -273,6 +313,7 @@ namespace GD_ControlCenter_WPF.Views.Pages
                 Dispatcher.Invoke(() =>
                 {
                     _isContinuousAutoScale = false;
+                    EnsureBoundaryRule();
                     if (_maxLimits.HasValue) SpecPlot.Plot.Axes.SetLimits(_maxLimits.Value);
                     SpecPlot.Refresh();
                     SaveLimitsToViewModel();
@@ -310,6 +351,7 @@ namespace GD_ControlCenter_WPF.Views.Pages
                     RenderPlot(_currentData);
                     if (_currentData == null)
                     {
+                        EnsureBoundaryRule();
                         if (_vm.SavedAxisLimits != null)
                             SpecPlot.Plot.Axes.SetLimits(_vm.SavedAxisLimits[0], _vm.SavedAxisLimits[1], _vm.SavedAxisLimits[2], _vm.SavedAxisLimits[3]);
                         else
@@ -386,19 +428,22 @@ namespace GD_ControlCenter_WPF.Views.Pages
                     Array.Copy(liveData.Intensities, _cachedIntensities, len);
                 }
 
+                // 关键顺序：必须先摘掉寻峰标注，再执行 AutoScale。
+                // ScottPlot 会把 Text 的坐标计入数据范围，而标注锚在「当前纵轴顶端」，
+                // 两者会互相抬升形成正反馈（纵轴每帧膨胀，直至撞上边界上限）。
+                ClearPeakAnnotations();
+
                 HandleScalingLogic(liveData);
 
-                // 标注层：寻峰垂直线
+                // 标注层：寻峰垂直线（在最终量程确定之后再绘制）
                 DrawTrackedPeaks(SpecPlot.Plot.Axes.GetLimits().Top);
             }
             else
             {
                 if (_livePlot != null) { SpecPlot.Plot.Remove(_livePlot); _livePlot = null; }
-                
+
                 // 清理可能遗留的峰线
-                foreach (var line in _peakLines) SpecPlot.Plot.Remove(line);
-                foreach (var txt in _peakTexts) SpecPlot.Plot.Remove(txt);
-                _peakLines.Clear(); _peakTexts.Clear();
+                ClearPeakAnnotations();
             }
 
             SpecPlot.Refresh();
@@ -406,14 +451,24 @@ namespace GD_ControlCenter_WPF.Views.Pages
 
         /// <summary>
         /// 处理坐标轴缩放逻辑与视野边界规则。
+        /// 调用前提：寻峰标注必须已经通过 ClearPeakAnnotations() 摘除，
+        /// 否则 AutoScale 会把标注文本当成数据点参与计算。
         /// </summary>
         private void HandleScalingLogic(SpectralData data)
         {
+            // 每帧按真实数据刷新边界上限：信号超过 70000 时边界同步抬高，
+            // 保证 AutoScale 的结果不会被钳位成与「最大范围」相同的视野。
+            UpdateBoundaryLimits(data);
+
             if (_isFirstFrame)
             {
-                _maxLimits = new AxisLimits(data.Wavelengths[0], data.Wavelengths[^1], -1000, 70000);
-                SpecPlot.Plot.Axes.Rules.Clear();
-                SpecPlot.Plot.Axes.Rules.Add(new ScottPlot.AxisRules.MaximumBoundary(SpecPlot.Plot.Axes.Bottom, SpecPlot.Plot.Axes.Left, _maxLimits.Value));
+                // 「最大范围」按钮使用的固定视野，与自动量程边界保持独立
+                if (!_maxLimits.HasValue)
+                {
+                    _maxLimits = new AxisLimits(data.Wavelengths[0], data.Wavelengths[^1], BoundaryBottom, BoundaryDefaultTop);
+                }
+
+                EnsureBoundaryRule();
 
                 if (_vm?.SavedAxisLimits != null)
                 {
@@ -435,14 +490,79 @@ namespace GD_ControlCenter_WPF.Views.Pages
         }
 
         /// <summary>
-        /// 在图表上绘制被追踪的特征峰垂直标注线与数据文本。
+        /// 刷新自动量程边界：Y 轴上限取 max(70000, 峰值×1.15)，只升不降，避免量程在帧间来回抖动。
         /// </summary>
-        private void DrawTrackedPeaks(double yAxisMax)
+        private void UpdateBoundaryLimits(SpectralData data)
+        {
+            if (data?.Wavelengths == null || data.Wavelengths.Length == 0) return;
+
+            // 「最大范围」的固定视野始终跟随当前硬件的波长跨度
+            _maxLimits = new AxisLimits(data.Wavelengths[0], data.Wavelengths[^1], BoundaryBottom, BoundaryDefaultTop);
+
+            double dataMax = 0;
+            var intensities = data.Intensities;
+            if (intensities != null)
+            {
+                for (int i = 0; i < intensities.Length; i++)
+                {
+                    if (intensities[i] > dataMax) dataMax = intensities[i];
+                }
+            }
+
+            double top = Math.Max(BoundaryDefaultTop, dataMax * BoundaryHeadroom);
+            // 上限只升不降：避免一帧尖峰之后边界反复回退造成量程抖动
+            if (_boundaryLimits.HasValue && _boundaryLimits.Value.Top > top)
+            {
+                top = _boundaryLimits.Value.Top;
+            }
+
+            _boundaryLimits = new AxisLimits(data.Wavelengths[0], data.Wavelengths[^1], BoundaryBottom, top);
+            EnsureBoundaryRule();
+        }
+
+        /// <summary>
+        /// 确保自动量程边界规则存在于图表上。规则可能因历史代码路径被清空，
+        /// 因此改为可自愈：缺失时重建，存在时仅同步最新边界。
+        /// </summary>
+        private void EnsureBoundaryRule()
+        {
+            var limits = _boundaryLimits ?? _maxLimits;
+            if (!limits.HasValue) return;
+
+            if (_boundaryRule == null)
+            {
+                _boundaryRule = new ScottPlot.AxisRules.MaximumBoundary(SpecPlot.Plot.Axes.Bottom, SpecPlot.Plot.Axes.Left, limits.Value);
+            }
+            else
+            {
+                _boundaryRule.Limits = limits.Value;
+            }
+
+            if (!SpecPlot.Plot.Axes.Rules.Contains(_boundaryRule))
+            {
+                SpecPlot.Plot.Axes.Rules.Add(_boundaryRule);
+            }
+        }
+
+        /// <summary>
+        /// 移除全部寻峰标注（垂直线 + 数值文本）。
+        /// 必须在 Axes.AutoScale() 之前调用：Text 的坐标会被计入数据范围，
+        /// 若标注锚在当前纵轴顶端，会与 AutoScale 互相抬升形成正反馈。
+        /// </summary>
+        private void ClearPeakAnnotations()
         {
             foreach (var line in _peakLines) SpecPlot.Plot.Remove(line);
             foreach (var txt in _peakTexts) SpecPlot.Plot.Remove(txt);
             _peakLines.Clear();
             _peakTexts.Clear();
+        }
+
+        /// <summary>
+        /// 在图表上绘制被追踪的特征峰垂直标注线与数据文本。
+        /// </summary>
+        private void DrawTrackedPeaks(double yAxisMax)
+        {
+            ClearPeakAnnotations();
 
             foreach (var peak in _peakTrackingService.TrackedPeaks)
             {
